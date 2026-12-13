@@ -4,7 +4,15 @@ Personal CUET PG (SCQP09) examination simulator and deep performance tracker bui
 
 ## Quick Start
 
+Requires **Node.js 22.5+** (uses the built-in `node:sqlite` module).
+
 ```bash
+# First time only
+npm install
+npm install --prefix client
+npm run build
+
+# Every time
 npm start
 ```
 
