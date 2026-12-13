@@ -1,15 +1,50 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { DatabaseSync } = require('node:sqlite');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
-const DB_PATH = path.join(DATA_DIR, 'examnexa.db');
+const DB_PATH = process.env.EXAMNEXA_DB_PATH || path.join(DATA_DIR, 'examnexa.db');
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
 let db = null;
+
+/**
+ * Normalizes a text fragment while preserving mathematical symbols, LaTeX commands,
+ * operators (+, -, *, /, ^, _, =, <, >, etc.), numbers, and structure.
+ */
+function normalizeQuestionText(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Computes a collision-resistant duplicate fingerprint across question text,
+ * code snippet, and all four options (sorted so option order permutations still match,
+ * while distinct questions sharing stems like "Which of the following is correct?" never collide).
+ */
+function computeQuestionHash({ question = '', code = '', options = {} }) {
+  const qNorm = normalizeQuestionText(question);
+  const cNorm = normalizeQuestionText(code);
+  const optsList = [
+    normalizeQuestionText(options.A ?? options.option_a ?? ''),
+    normalizeQuestionText(options.B ?? options.option_b ?? ''),
+    normalizeQuestionText(options.C ?? options.option_c ?? ''),
+    normalizeQuestionText(options.D ?? options.option_d ?? '')
+  ].sort();
+
+  if (!qNorm && !cNorm && optsList.every((o) => !o)) {
+    return '';
+  }
+
+  const canonical = JSON.stringify([qNorm, cNorm, optsList]);
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
 
 function initSchema(database) {
   database.exec(`
@@ -19,6 +54,7 @@ function initSchema(database) {
     CREATE TABLE IF NOT EXISTS question_sets (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       title TEXT NOT NULL,
+      is_archived INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -84,7 +120,7 @@ function initSchema(database) {
     CREATE TABLE IF NOT EXISTS attempt_answers (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       attempt_id INTEGER NOT NULL REFERENCES attempts(id) ON DELETE CASCADE,
-      question_id INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+      question_id INTEGER NOT NULL REFERENCES questions(id) ON DELETE RESTRICT,
       question_order INTEGER NOT NULL,
       selected_option TEXT,
       first_selected_option TEXT,
@@ -103,6 +139,42 @@ function initSchema(database) {
     CREATE INDEX IF NOT EXISTS idx_attempt_answers_attempt ON attempt_answers(attempt_id);
     CREATE INDEX IF NOT EXISTS idx_attempt_answers_question ON attempt_answers(question_id);
   `);
+
+  // Non-destructive schema migrations for existing databases
+  const setCols = database
+    .prepare("PRAGMA table_info('question_sets')")
+    .all()
+    .map((c) => c.name);
+  if (!setCols.includes('is_archived')) {
+    database.exec('ALTER TABLE question_sets ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0;');
+  }
+
+  const versionRow = database.prepare('PRAGMA user_version').get();
+  const currentVersion = Number(versionRow?.user_version || 0);
+
+  if (currentVersion < 2) {
+    // Recompute all question hashes with math-preserving + option-aware hashing
+    const allQuestions = database
+      .prepare('SELECT id, question_text, code_snippet, option_a, option_b, option_c, option_d FROM questions')
+      .all();
+    const updHash = database.prepare('UPDATE questions SET normalized_hash = ? WHERE id = ?');
+
+    database.exec('BEGIN');
+    try {
+      for (const q of allQuestions) {
+        const nextHash = computeQuestionHash({
+          question: q.question_text,
+          code: q.code_snippet,
+          options: q
+        });
+        updHash.run(nextHash, q.id);
+      }
+      database.exec('PRAGMA user_version = 2; COMMIT;');
+    } catch (err) {
+      database.exec('ROLLBACK');
+      throw err;
+    }
+  }
 }
 
 function getDb() {
@@ -122,14 +194,6 @@ function closeDb() {
     }
     db = null;
   }
-}
-
-function normalizeQuestionText(text) {
-  return String(text || '')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .replace(/[^\w\s]/g, '')
-    .trim();
 }
 
 function regradeAttempt(database, attemptId) {
@@ -304,5 +368,6 @@ module.exports = {
   getDb,
   closeDb,
   normalizeQuestionText,
+  computeQuestionHash,
   regradeAttempt
 };

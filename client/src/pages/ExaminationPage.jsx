@@ -112,21 +112,78 @@ export function ExaminationPage({ attemptId, onNavigate }) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
-  // Keep latest state in refs for timers, sendBeacon, and auto-submit
+  // Keep latest state in refs for wall-clock timers, sendBeacon, and auto-submit
   const itemsRef = useRef([]);
   const timeRef = useRef(5400);
   const indexRef = useRef(0);
+  const draftOptionRef = useRef(null);
   const phaseRef = useRef('loading');
   const submittingRef = useRef(false);
+
+  // Wall-clock deadline and active-question time tracking refs
+  const endTimeMsRef = useRef(null);
+  const questionLastTickMsRef = useRef(null);
+  const questionCarryMsRef = useRef(0);
+  const radioSaveTimeoutRef = useRef(null);
 
   itemsRef.current = items;
   timeRef.current = timeRemaining;
   indexRef.current = currentIndex;
+  draftOptionRef.current = draftOption;
   phaseRef.current = phase;
   submittingRef.current = submitting;
 
   // Track last distinct selected option per question during session for answer_change_count
   const lastChosenRef = useRef(new Map());
+
+  const initWallClockRefs = useCallback((remainingSeconds) => {
+    const now = Date.now();
+    endTimeMsRef.current = now + Math.max(0, Number(remainingSeconds) || 0) * 1000;
+    questionLastTickMsRef.current = now;
+    questionCarryMsRef.current = 0;
+  }, []);
+
+  const flushActiveQuestionTime = useCallback(() => {
+    if (phaseRef.current !== 'exam' || submittingRef.current) return;
+    const now = Date.now();
+    if (questionLastTickMsRef.current === null) {
+      questionLastTickMsRef.current = now;
+      return;
+    }
+
+    // Do not count time past the exam deadline (e.g., if laptop slept past exam end)
+    const effectiveNow =
+      endTimeMsRef.current !== null ? Math.min(now, endTimeMsRef.current) : now;
+    const deltaMs = Math.max(0, effectiveNow - questionLastTickMsRef.current);
+    const totalMs = deltaMs + questionCarryMsRef.current;
+    const wholeSeconds = Math.floor(totalMs / 1000);
+
+    questionCarryMsRef.current = totalMs % 1000;
+    questionLastTickMsRef.current = now;
+
+    if (wholeSeconds > 0) {
+      const idx = indexRef.current;
+      if (itemsRef.current[idx]) {
+        const nextList = itemsRef.current.map((it, i) =>
+          i === idx
+            ? { ...it, time_spent_seconds: (Number(it.time_spent_seconds) || 0) + wholeSeconds }
+            : it
+        );
+        itemsRef.current = nextList;
+        setItems(nextList);
+      }
+    }
+  }, []);
+
+  const syncRemainingFromClock = useCallback(() => {
+    if (endTimeMsRef.current === null) return timeRef.current;
+    const nextRemaining = Math.max(0, Math.ceil((endTimeMsRef.current - Date.now()) / 1000));
+    if (nextRemaining !== timeRef.current) {
+      timeRef.current = nextRemaining;
+      setTimeRemaining(nextRemaining);
+    }
+    return nextRemaining;
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -146,14 +203,27 @@ export function ExaminationPage({ attemptId, onNavigate }) {
           }
         });
         setItems(loadedItems);
+        itemsRef.current = loadedItems;
         const startIdx = Math.min(
           Math.max(0, Number(res.attempt.current_index) || 0),
           Math.max(0, loadedItems.length - 1)
         );
         setCurrentIndex(startIdx);
-        setDraftOption(loadedItems[startIdx]?.selected_option || null);
-        setTimeRemaining(Number(res.attempt.time_remaining_seconds) || 0);
-        setPhase(res.attempt.instructions_accepted ? 'exam' : 'instructions');
+        indexRef.current = startIdx;
+        const initialDraft = loadedItems[startIdx]?.selected_option || null;
+        setDraftOption(initialDraft);
+        draftOptionRef.current = initialDraft;
+        const initialRem = Math.max(0, Number(res.attempt.time_remaining_seconds) || 0);
+        setTimeRemaining(initialRem);
+        timeRef.current = initialRem;
+        if (res.attempt.instructions_accepted) {
+          initWallClockRefs(initialRem);
+          setPhase('exam');
+          phaseRef.current = 'exam';
+        } else {
+          setPhase('instructions');
+          phaseRef.current = 'instructions';
+        }
       } catch (err) {
         if (!active) return;
         setError(err.message);
@@ -163,26 +233,34 @@ export function ExaminationPage({ attemptId, onNavigate }) {
     load();
     return () => {
       active = false;
+      if (radioSaveTimeoutRef.current) {
+        clearTimeout(radioSaveTimeoutRef.current);
+      }
     };
-  }, [attemptId, onNavigate]);
+  }, [attemptId, onNavigate, initWallClockRefs]);
 
-  const buildProgressPayload = useCallback((statusOverride = 'in_progress', accepted = true) => {
-    return {
-      status: statusOverride,
-      timeRemainingSeconds: timeRef.current,
-      currentIndex: indexRef.current,
-      instructionsAccepted: accepted,
-      answers: itemsRef.current.map((it) => ({
-        question_id: it.question_id,
-        selected_option: it.selected_option,
-        first_selected_option: it.first_selected_option,
-        palette_status: it.palette_status,
-        time_spent_seconds: it.time_spent_seconds,
-        visit_count: it.visit_count,
-        answer_change_count: it.answer_change_count
-      }))
-    };
-  }, []);
+  const buildProgressPayload = useCallback(
+    (statusOverride = 'in_progress', accepted = true) => {
+      flushActiveQuestionTime();
+      const rem = syncRemainingFromClock();
+      return {
+        status: statusOverride,
+        timeRemainingSeconds: rem,
+        currentIndex: indexRef.current,
+        instructionsAccepted: accepted,
+        answers: itemsRef.current.map((it) => ({
+          question_id: it.question_id,
+          selected_option: it.selected_option,
+          first_selected_option: it.first_selected_option,
+          palette_status: it.palette_status,
+          time_spent_seconds: it.time_spent_seconds,
+          visit_count: it.visit_count,
+          answer_change_count: it.answer_change_count
+        }))
+      };
+    },
+    [flushActiveQuestionTime, syncRemainingFromClock]
+  );
 
   const persistProgress = useCallback(
     async (statusOverride = 'in_progress', showIndicator = false) => {
@@ -204,11 +282,14 @@ export function ExaminationPage({ attemptId, onNavigate }) {
   const finalizeSubmit = useCallback(
     async (commitCurrentDraft = false) => {
       if (submittingRef.current) return;
+      flushActiveQuestionTime();
+      const rem = syncRemainingFromClock();
       setSubmitting(true);
       submittingRef.current = true;
 
       let finalItems = itemsRef.current;
-      if (commitCurrentDraft && draftOption) {
+      const currentDraft = draftOptionRef.current;
+      if (commitCurrentDraft && currentDraft) {
         const idx = indexRef.current;
         finalItems = itemsRef.current.map((it, i) => {
           if (i !== idx) return it;
@@ -218,7 +299,8 @@ export function ExaminationPage({ attemptId, onNavigate }) {
               : 'answered';
           return {
             ...it,
-            selected_option: draftOption,
+            selected_option: currentDraft,
+            first_selected_option: it.first_selected_option || currentDraft,
             palette_status: nextStatus
           };
         });
@@ -226,7 +308,7 @@ export function ExaminationPage({ attemptId, onNavigate }) {
 
       try {
         await api.submitAttempt(attemptId, {
-          timeRemainingSeconds: timeRef.current,
+          timeRemainingSeconds: rem,
           answers: finalItems.map((it) => ({
             question_id: it.question_id,
             selected_option: it.selected_option,
@@ -244,64 +326,74 @@ export function ExaminationPage({ attemptId, onNavigate }) {
         setError(`Submission failed: ${err.message}`);
       }
     },
-    [attemptId, draftOption, onNavigate]
+    [attemptId, onNavigate, flushActiveQuestionTime, syncRemainingFromClock]
   );
 
-  // 1-second exam countdown + active per-question time tracker
+  // Wall-clock exam countdown + active per-question time tracker (zero drift, immune to option clicks)
   useEffect(() => {
     if (phase !== 'exam') return;
-    const timer = setInterval(() => {
+    if (endTimeMsRef.current === null) {
+      initWallClockRefs(timeRef.current);
+    }
+
+    const tick = () => {
       if (submittingRef.current) return;
+      flushActiveQuestionTime();
+      const rem = syncRemainingFromClock();
+      if (rem <= 0) {
+        finalizeSubmit(true);
+      }
+    };
 
-      setItems((prev) => {
-        const idx = indexRef.current;
-        if (!prev[idx]) return prev;
-        const next = [...prev];
-        next[idx] = {
-          ...next[idx],
-          time_spent_seconds: (Number(next[idx].time_spent_seconds) || 0) + 1
-        };
-        return next;
-      });
+    const timer = setInterval(tick, 250);
+    window.addEventListener('focus', tick);
 
-      setTimeRemaining((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          finalizeSubmit(true);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', tick);
+    };
+  }, [phase, initWallClockRefs, flushActiveQuestionTime, syncRemainingFromClock, finalizeSubmit]);
 
-    return () => clearInterval(timer);
-  }, [phase, finalizeSubmit]);
-
-  // Periodic auto-save every 10 seconds + beforeunload sendBeacon
+  // Periodic auto-save every 5 seconds + immediate beacon on tab hide / pagehide / beforeunload
   useEffect(() => {
     if (phase !== 'exam') return;
     const autoSave = setInterval(() => {
       persistProgress('in_progress', false);
-    }, 10000);
+    }, 5000);
 
-    const handleBeforeUnload = () => {
+    const sendBeaconSnapshot = () => {
       if (phaseRef.current !== 'exam' || submittingRef.current) return;
       try {
         const payload = JSON.stringify(buildProgressPayload('in_progress', true));
-        navigator.sendBeacon(`/api/attempts/${attemptId}/progress`, payload);
+        const blob = new Blob([payload], { type: 'application/json' });
+        navigator.sendBeacon(`/api/attempts/${attemptId}/progress`, blob);
       } catch (_) {
         // ignore
       }
     };
 
-    window.addEventListener('beforeunload', handleBeforeUnload);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        sendBeaconSnapshot();
+      } else if (document.visibilityState === 'visible') {
+        flushActiveQuestionTime();
+        syncRemainingFromClock();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', sendBeaconSnapshot);
+    window.addEventListener('beforeunload', sendBeaconSnapshot);
     return () => {
       clearInterval(autoSave);
-      window.removeEventListener('beforeunload', handleBeforeUnload);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', sendBeaconSnapshot);
+      window.removeEventListener('beforeunload', sendBeaconSnapshot);
     };
-  }, [phase, attemptId, persistProgress, buildProgressPayload]);
+  }, [phase, attemptId, persistProgress, buildProgressPayload, flushActiveQuestionTime, syncRemainingFromClock]);
 
   const handleBeginExam = async () => {
+    initWallClockRefs(timeRef.current);
     setPhase('exam');
     phaseRef.current = 'exam';
     try {
@@ -312,6 +404,10 @@ export function ExaminationPage({ attemptId, onNavigate }) {
   };
 
   const goToQuestion = (targetIdx, updatedList = null) => {
+    flushActiveQuestionTime();
+    questionCarryMsRef.current = 0;
+    questionLastTickMsRef.current = Date.now();
+
     const base = updatedList || itemsRef.current;
     if (targetIdx < 0 || targetIdx >= base.length) return;
 
@@ -328,12 +424,15 @@ export function ExaminationPage({ attemptId, onNavigate }) {
     itemsRef.current = nextList;
     setCurrentIndex(targetIdx);
     indexRef.current = targetIdx;
-    setDraftOption(nextList[targetIdx]?.selected_option || null);
+    const nextDraft = nextList[targetIdx]?.selected_option || null;
+    setDraftOption(nextDraft);
+    draftOptionRef.current = nextDraft;
     persistProgress('in_progress', false);
   };
 
   const handleSelectRadio = (optKey) => {
     setDraftOption(optKey);
+    draftOptionRef.current = optKey;
     const current = itemsRef.current[currentIndex];
     if (!current) return;
 
@@ -342,16 +441,23 @@ export function ExaminationPage({ attemptId, onNavigate }) {
     const isChange = prevChosen !== null && prevChosen !== optKey;
     lastChosenRef.current.set(qId, optKey);
 
-    setItems((prev) =>
-      prev.map((it, i) => {
-        if (i !== currentIndex) return it;
-        return {
-          ...it,
-          first_selected_option: it.first_selected_option || optKey,
-          answer_change_count: (Number(it.answer_change_count) || 0) + (isChange ? 1 : 0)
-        };
-      })
-    );
+    const nextList = itemsRef.current.map((it, i) => {
+      if (i !== currentIndex) return it;
+      return {
+        ...it,
+        first_selected_option: it.first_selected_option || optKey,
+        answer_change_count: (Number(it.answer_change_count) || 0) + (isChange ? 1 : 0)
+      };
+    });
+    itemsRef.current = nextList;
+    setItems(nextList);
+
+    if (radioSaveTimeoutRef.current) {
+      clearTimeout(radioSaveTimeoutRef.current);
+    }
+    radioSaveTimeoutRef.current = setTimeout(() => {
+      persistProgress('in_progress', false);
+    }, 400);
   };
 
   const handleSaveAndNext = () => {
@@ -414,6 +520,7 @@ export function ExaminationPage({ attemptId, onNavigate }) {
 
   const handleClearResponse = () => {
     setDraftOption(null);
+    draftOptionRef.current = null;
     const idx = currentIndex;
     const nextList = itemsRef.current.map((it, i) => {
       if (i !== idx) return it;

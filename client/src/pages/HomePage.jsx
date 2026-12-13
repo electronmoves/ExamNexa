@@ -94,12 +94,20 @@ export function HomePage({ onNavigate }) {
   };
 
   const handleDeleteSet = async (setItem) => {
-    if (!window.confirm(`Delete "${setItem.title}" and its ${setItem.question_count} questions?`)) {
+    if (
+      !window.confirm(
+        `Remove "${setItem.title}" from your active sets?\n(Any completed test results and analytics from this set will be preserved.)`
+      )
+    ) {
       return;
     }
     try {
-      await api.deleteSet(setItem.id);
-      setNotice(`Deleted "${setItem.title}".`);
+      const res = await api.deleteSet(setItem.id);
+      setNotice(
+        res.archived
+          ? `Archived "${setItem.title}" (past test results and analytics preserved).`
+          : `Deleted "${setItem.title}".`
+      );
       loadData();
     } catch (err) {
       setError(err.message);

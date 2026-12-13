@@ -1,19 +1,35 @@
 const express = require('express');
-const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const {
   DATA_DIR,
   getDb,
-  normalizeQuestionText,
+  computeQuestionHash,
   regradeAttempt
 } = require('./db');
 
 const app = express();
-const PORT = process.env.PORT || 5000;
+const PORT = Number(process.env.PORT) || 5000;
+const HOST = process.env.HOST || '127.0.0.1';
 const MAX_IMPORT_QUESTIONS = 75;
 
-app.use(cors());
+// Block cross-site requests from external websites visiting localhost in the user's browser
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const parsed = new URL(origin);
+      const allowedHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
+      if (!allowedHosts.has(parsed.hostname)) {
+        return res.status(403).json({ error: 'Cross-origin request blocked.' });
+      }
+    } catch (_) {
+      return res.status(403).json({ error: 'Invalid Origin header.' });
+    }
+  }
+  next();
+});
+
 app.use(express.json({ limit: '15mb' }));
 app.use(express.text({ type: 'text/plain', limit: '15mb' }));
 
@@ -79,7 +95,12 @@ function parseAndValidateImportPayload(rawInput, overrideTitle = '') {
 
   const db = getDb();
   const existingHashes = new Set(
-    db.prepare('SELECT normalized_hash FROM questions').all().map((r) => r.normalized_hash)
+    db.prepare(`
+      SELECT q.normalized_hash
+      FROM questions q
+      JOIN question_sets qs ON qs.id = q.set_id
+      WHERE qs.is_archived = 0
+    `).all().map((r) => r.normalized_hash)
   );
 
   const batchHashes = new Map();
@@ -133,7 +154,11 @@ function parseAndValidateImportPayload(rawInput, overrideTitle = '') {
       : rawDiff.charAt(0).toUpperCase() + rawDiff.slice(1).toLowerCase();
     const explanation = String(item.explanation || '').trim();
 
-    const normHash = normalizeQuestionText(questionText + ' ' + code);
+    const normHash = computeQuestionHash({
+      question: questionText,
+      code,
+      options: { A: optA, B: optB, C: optC, D: optD }
+    });
     let duplicateType = null;
     if (normHash && batchHashes.has(normHash)) {
       duplicateType = 'in_batch';
@@ -193,6 +218,7 @@ app.get('/api/sets', (_req, res) => {
       (SELECT max_score FROM attempts a WHERE a.set_id = qs.id AND a.status = 'completed' ORDER BY a.completed_at DESC LIMIT 1) AS last_max_score
     FROM question_sets qs
     LEFT JOIN questions q ON q.set_id = qs.id
+    WHERE qs.is_archived = 0
     GROUP BY qs.id
     ORDER BY qs.created_at DESC, qs.id DESC
   `).all();
@@ -275,11 +301,26 @@ app.post('/api/sets/import', (req, res) => {
 app.delete('/api/sets/:id', (req, res) => {
   const db = getDb();
   const id = Number(req.params.id);
-  const info = db.prepare('DELETE FROM question_sets WHERE id = ?').run(id);
-  if (info.changes === 0) {
+  const existing = db.prepare('SELECT id, is_archived FROM question_sets WHERE id = ?').get(id);
+  if (!existing || existing.is_archived) {
     return res.status(404).json({ error: 'Question set not found' });
   }
-  res.json({ ok: true });
+
+  const refRow = db.prepare(`
+    SELECT COUNT(*) AS cnt
+    FROM attempt_answers aa
+    JOIN questions q ON q.id = aa.question_id
+    WHERE q.set_id = ?
+  `).get(id);
+
+  if (Number(refRow?.cnt || 0) > 0) {
+    // Soft-archive so historical test answers, reviews, and analytics stay 100% intact
+    db.prepare('UPDATE question_sets SET is_archived = 1 WHERE id = ?').run(id);
+    return res.json({ ok: true, archived: true });
+  }
+
+  db.prepare('DELETE FROM question_sets WHERE id = ?').run(id);
+  res.json({ ok: true, archived: false });
 });
 
 // ---------- QUESTIONS (FLAG & EDIT WITH AUTO-REGRADE) ----------
@@ -315,7 +356,11 @@ app.patch('/api/questions/:id', (req, res) => {
     return res.status(400).json({ error: 'Question text and all 4 options must be non-empty' });
   }
 
-  const normHash = normalizeQuestionText(questionText + ' ' + codeSnippet);
+  const normHash = computeQuestionHash({
+    question: questionText,
+    code: codeSnippet,
+    options: { A: optionA, B: optionB, C: optionC, D: optionD }
+  });
   const answerChanged = correctOption !== existing.correct_option;
 
   db.exec('BEGIN');
@@ -417,7 +462,7 @@ app.post('/api/attempts', (req, res) => {
             : 'Custom Practice Test';
     }
   } else if (setId) {
-    const setRow = db.prepare('SELECT * FROM question_sets WHERE id = ?').get(Number(setId));
+    const setRow = db.prepare('SELECT * FROM question_sets WHERE id = ? AND is_archived = 0').get(Number(setId));
     if (!setRow) {
       return res.status(404).json({ error: 'Question set not found.' });
     }
@@ -979,24 +1024,36 @@ app.get('/api/analytics', (_req, res) => {
     }))
     .sort((a, b) => a.accuracyPct - b.accuracyPct);
 
-  // Per-question historical bank
+  // Per-question historical bank (includes active questions + any archived question with completed attempts)
   const questionBankRows = db.prepare(`
     SELECT
       q.*,
       qs.title AS set_title,
+      qs.is_archived AS set_is_archived,
       COUNT(CASE WHEN a.status = 'completed' THEN aa.id END) AS total_attempts,
       SUM(CASE WHEN a.status = 'completed' AND aa.is_evaluated = 1 THEN 1 ELSE 0 END) AS evaluated_count,
       SUM(CASE WHEN a.status = 'completed' AND aa.is_correct = 1 THEN 1 ELSE 0 END) AS correct_count,
       SUM(CASE WHEN a.status = 'completed' AND aa.is_correct = 0 THEN 1 ELSE 0 END) AS wrong_count,
       SUM(CASE WHEN a.status = 'completed' AND aa.answer_transition = 'right_to_wrong' THEN 1 ELSE 0 END) AS r2w_count,
-      AVG(CASE WHEN a.status = 'completed' THEN aa.time_spent_seconds END) AS avg_time_seconds
+      AVG(CASE WHEN a.status = 'completed' THEN aa.time_spent_seconds END) AS avg_time_seconds,
+      (
+        SELECT aa_last.is_correct
+        FROM attempt_answers aa_last
+        JOIN attempts a_last ON a_last.id = aa_last.attempt_id
+        WHERE aa_last.question_id = q.id AND a_last.status = 'completed'
+        ORDER BY a_last.completed_at DESC, a_last.id DESC
+        LIMIT 1
+      ) AS last_is_correct
     FROM questions q
     JOIN question_sets qs ON qs.id = q.set_id
     LEFT JOIN attempt_answers aa ON aa.question_id = q.id
     LEFT JOIN attempts a ON a.id = aa.attempt_id
     GROUP BY q.id
+    HAVING qs.is_archived = 0 OR total_attempts > 0
     ORDER BY q.id DESC
   `).all();
+
+  let activeQuestionsInBank = 0;
 
   const questionBank = questionBankRows.map((q) => {
     const evalCount = Number(q.evaluated_count || 0);
@@ -1005,15 +1062,21 @@ app.get('/api/analytics', (_req, res) => {
     const totalAttempts = Number(q.total_attempts || 0);
     const avgTime = q.avg_time_seconds != null ? Math.round(Number(q.avg_time_seconds)) : 0;
     const accuracyPct = evalCount > 0 ? Number(((correctCount / evalCount) * 100).toFixed(1)) : null;
+    const lastIsCorrect = q.last_is_correct;
+    const isArchived = Number(q.set_is_archived || 0) === 1;
+
+    if (!isArchived) {
+      activeQuestionsInBank += 1;
+    }
 
     let masteryStatus = 'unseen';
     if (totalAttempts > 0) {
-      if (wrongCount > 0 && (accuracyPct === null || accuracyPct < 75)) {
-        masteryStatus = 'weak';
-      } else if (evalCount === 0) {
+      if (evalCount === 0 || lastIsCorrect !== 1 || accuracyPct === null || accuracyPct < 80) {
         masteryStatus = 'weak';
       } else if (avgTime > 90) {
         masteryStatus = 'needs_speed';
+      } else if (correctCount < 2) {
+        masteryStatus = 'learning';
       } else {
         masteryStatus = 'mastered';
       }
@@ -1021,6 +1084,7 @@ app.get('/api/analytics', (_req, res) => {
 
     return {
       ...q,
+      set_title: isArchived ? `${q.set_title} (Archived)` : q.set_title,
       total_attempts: totalAttempts,
       evaluated_count: evalCount,
       correct_count: correctCount,
@@ -1035,7 +1099,7 @@ app.get('/api/analytics', (_req, res) => {
   res.json({
     summary: {
       testsCompleted: completedAttempts.length,
-      totalQuestionsInBank: questionBank.length,
+      totalQuestionsInBank: activeQuestionsInBank,
       questionsAttempted: totalEvaluated,
       totalCorrect,
       totalWrong,
@@ -1085,7 +1149,7 @@ app.get('/api/backup/export', (_req, res) => {
   const db = getDb();
   const payload = {
     app: 'Examnexa',
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     data: {
       question_sets: db.prepare('SELECT * FROM question_sets ORDER BY id ASC').all(),
@@ -1120,7 +1184,7 @@ app.post('/api/backup/restore', (req, res) => {
   try {
     const safety = {
       app: 'Examnexa',
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       data: {
         question_sets: db.prepare('SELECT * FROM question_sets ORDER BY id ASC').all(),
@@ -1143,9 +1207,9 @@ app.post('/api/backup/restore', (req, res) => {
       DELETE FROM question_sets;
     `);
 
-    const insSet = db.prepare('INSERT INTO question_sets (id, title, created_at) VALUES (?, ?, ?)');
+    const insSet = db.prepare('INSERT INTO question_sets (id, title, is_archived, created_at) VALUES (?, ?, ?, ?)');
     for (const r of backup.data.question_sets) {
-      insSet.run(r.id, r.title, r.created_at);
+      insSet.run(r.id, r.title, r.is_archived ? 1 : 0, r.created_at);
     }
 
     const insQ = db.prepare(`
@@ -1156,8 +1220,13 @@ app.post('/api/backup/restore', (req, res) => {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const r of backup.data.questions) {
+      const computedHash = computeQuestionHash({
+        question: r.question_text,
+        code: r.code_snippet || '',
+        options: r
+      });
       insQ.run(
-        r.id, r.set_id, r.question_text, r.normalized_hash || normalizeQuestionText(r.question_text),
+        r.id, r.set_id, r.question_text, computedHash,
         r.code_snippet || '', r.option_a, r.option_b, r.option_c, r.option_d, r.correct_option,
         r.subject || 'General', r.topic || 'General', r.difficulty || 'Medium',
         r.explanation || '', r.is_flagged ? 1 : 0, r.flag_note || '', r.created_at, r.updated_at || r.created_at
@@ -1225,7 +1294,7 @@ if (fs.existsSync(CLIENT_DIST)) {
   });
 }
 
-app.listen(PORT, () => {
+app.listen(PORT, HOST, () => {
   getDb();
-  console.log(`Examnexa server running on http://localhost:${PORT}`);
+  console.log(`Examnexa server running on http://${HOST}:${PORT}`);
 });

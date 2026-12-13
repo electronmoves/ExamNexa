@@ -560,6 +560,7 @@ export function AnalyticsPage({ onNavigate }) {
             {[
               { id: 'all', label: 'All' },
               { id: 'weak', label: `Weak (${weakIds.length})` },
+              { id: 'learning', label: 'Learning' },
               { id: 'needs_speed', label: 'Slow' },
               { id: 'mastered', label: 'Mastered' },
               { id: 'unseen', label: 'Unseen' },
@@ -618,11 +619,13 @@ export function AnalyticsPage({ onNavigate }) {
                         className={`pill ${
                           q.mastery_status === 'mastered'
                             ? 'pill-green'
-                            : q.mastery_status === 'weak'
-                              ? 'pill-red'
-                              : q.mastery_status === 'needs_speed'
-                                ? 'pill-amber'
-                                : 'pill-slate'
+                            : q.mastery_status === 'learning'
+                              ? 'pill-blue'
+                              : q.mastery_status === 'weak'
+                                ? 'pill-red'
+                                : q.mastery_status === 'needs_speed'
+                                  ? 'pill-amber'
+                                  : 'pill-slate'
                         }`}
                       >
                         {q.mastery_status.replace('_', ' ')}
